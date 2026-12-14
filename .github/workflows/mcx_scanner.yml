@@ -3,10 +3,10 @@ name: MCX Mini Volatility Scanner
 on:
   schedule:
     # Monday-Friday coverage from 08:55 AM IST (03:25 UTC) to 11:55 PM IST (18:25 UTC)
-    # Split into three 5-hour sessions to stay within GitHub Actions job runtime limits
-    - cron: "25 3 * * 1-5"   # 08:55 AM - 01:55 PM IST
-    - cron: "25 8 * * 1-5"   # 01:55 PM - 06:55 PM IST
-    - cron: "25 13 * * 1-5"  # 06:55 PM - 11:55 PM IST
+    # Split into three 5h30m sessions (30m overlap buffer for GitHub cron delays) within GitHub's 6h limit
+    - cron: "25 3 * * 1-5"   # 08:55 AM - 02:25 PM IST (handed over at ~01:55 PM)
+    - cron: "25 8 * * 1-5"   # 01:55 PM - 07:25 PM IST (handed over at ~06:55 PM)
+    - cron: "25 13 * * 1-5"  # 06:55 PM - 11:56 PM IST (auto-stops at market close)
   workflow_dispatch:
     inputs:
       test_mode:
@@ -18,9 +18,9 @@ on:
           - "false"
           - "true"
       duration_seconds:
-        description: "Live scan duration in seconds (default 18000 = 5 hours)"
+        description: "Live scan duration in seconds (default 19800 = 5h 30m)"
         required: false
-        default: "18000"
+        default: "19800"
         type: string
 
 concurrency:
@@ -30,7 +30,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 315
+    timeout-minutes: 345
 
     steps:
       - name: Checkout repository
@@ -63,7 +63,7 @@ jobs:
           else
             DURATION="${{ github.event.inputs.duration_seconds }}"
             if [ -z "$DURATION" ]; then
-              DURATION="18000"
+              DURATION="19800"
             fi
             python main.py --duration "$DURATION"
           fi
