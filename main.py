@@ -48,14 +48,15 @@ def run_test() -> int:
     )
     snapshot, ticks_received = engine.build_test_snapshot()
     logger.info(
-        "WebSocket ticks received: %d | Selected %s | LTP=%.2f | ATR=%.2fx | 5L OBI=%+.1f%% | Turnover=INR %.2f Cr | ATM=%s",
+        "WebSocket ticks received: %d | Selected %s | LTP=%.2f | Score=%.1f/10 (%s) | Spread=%.2f%% | News=%s | Option=%s",
         ticks_received,
         snapshot.contract.symbol,
         snapshot.ltp,
-        snapshot.atr_ratio,
-        snapshot.obi_5_pct,
-        snapshot.turnover_cr,
-        snapshot.option_contract.symbol,
+        snapshot.score,
+        snapshot.final_call,
+        snapshot.option_health.spread_pct,
+        snapshot.news.bias,
+        snapshot.option_health.contract.symbol,
     )
 
     logger.info("=== [4/4] Generating Gemini summary and sending Telegram test alert ===")

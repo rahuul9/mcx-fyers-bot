@@ -7,7 +7,7 @@ import io
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import requests
 
@@ -141,14 +141,14 @@ class MCXSymbolResolver:
         """Resolve active near-month mini futures for all 4 MCX mini commodities."""
         return {u: self.resolve_active_future(u, today=today) for u in TARGET_UNDERLYINGS}
 
-    def resolve_atm_option(
+    def resolve_option_candidates(
         self,
         underlying: str,
         spot_price: float,
         option_type: str,
         today: Optional[date] = None,
-    ) -> MCXContract:
-        """Resolve nearest ATM CE or PE option, auto-rolling to next month if <= 2 trading days remain."""
+    ) -> Tuple[MCXContract, MCXContract]:
+        """Resolve (ATM, 1-step ITM) option contracts, auto-rolling if <= 2 trading days remain."""
         self._ensure_loaded()
         opt_kind = option_type.upper().strip()
         if opt_kind not in ("CE", "PE"):
@@ -170,8 +170,36 @@ class MCXSymbolResolver:
                 chosen_expiry = exp
                 break
 
-        chain = [c for c in matching if c.expiry_date == chosen_expiry]
-        return min(chain, key=lambda c: (abs(c.strike - spot_price), c.strike))
+        chain = sorted(
+            [c for c in matching if c.expiry_date == chosen_expiry],
+            key=lambda c: c.strike,
+        )
+        atm_idx = min(range(len(chain)), key=lambda i: (abs(chain[i].strike - spot_price), chain[i].strike))
+        atm = chain[atm_idx]
+
+        # For CE, 1-step ITM is lower strike (index - 1); for PE, 1-step ITM is higher strike (index + 1)
+        if opt_kind == "CE":
+            itm_idx = max(0, atm_idx - 1)
+        else:
+            itm_idx = min(len(chain) - 1, atm_idx + 1)
+        itm1 = chain[itm_idx]
+        return atm, itm1
+
+    def resolve_atm_option(
+        self,
+        underlying: str,
+        spot_price: float,
+        option_type: str,
+        today: Optional[date] = None,
+    ) -> MCXContract:
+        """Resolve nearest ATM CE or PE option, auto-rolling to next month if <= 2 trading days remain."""
+        atm, _ = self.resolve_option_candidates(
+            underlying=underlying,
+            spot_price=spot_price,
+            option_type=option_type,
+            today=today,
+        )
+        return atm
 
 
 if __name__ == "__main__":
