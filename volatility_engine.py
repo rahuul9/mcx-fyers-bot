@@ -16,6 +16,7 @@ import requests
 from fyers_apiv3 import fyersModel
 from fyers_apiv3.FyersWebsocket import data_ws
 from google import genai
+from google.genai import types
 
 from mcx_symbol_resolver import MCXContract, MCXSymbolResolver, trading_days_remaining
 from news_sentiment import NewsSentiment, NewsSentimentFetcher
@@ -27,7 +28,7 @@ ATR_PERIOD = 14
 ATR_EXPANSION_THRESHOLD = 1.8
 VOLUME_DELTA_THRESHOLD_PCT = 25.0
 DEFAULT_COOLDOWN_SECONDS = 300
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MODELS = ("gemini-4-hydrogen", "gemini-3.5-flash", "gemini-3.5-flash-lite")
 
 logger = logging.getLogger(__name__)
 
@@ -255,23 +256,28 @@ def _round_tick(price: float, tick_size: float) -> float:
 
 
 def _call_gemini(prompt: str, fallback_text: str, api_key: Optional[str]) -> Tuple[str, str]:
-    """Call gemini-3.5-flash-lite with 1 retry and deterministic fallback."""
+    """Call strongest available Gemini model with low-latency config and cascading fallbacks."""
     if not api_key:
         return fallback_text, "raw-fallback"
 
-    for attempt in range(2):
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=18000))
+    fast_cfg = types.GenerateContentConfig(
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
+    )
+    for model_name in GEMINI_MODELS:
         try:
-            client = genai.Client(api_key=api_key)
-            response = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=fast_cfg,
+            )
             text = (response.text or "").strip()
             if text:
-                return text, GEMINI_MODEL
+                return text, model_name
         except Exception as exc:
-            logger.warning("Gemini call attempt %d failed (%s)", attempt + 1, exc)
-            if attempt == 0:
-                time.sleep(1.5)
+            logger.warning("Gemini model %s failed (%s); trying next fallback.", model_name, exc)
 
-    logger.warning("Falling back to deterministic raw summary.")
+    logger.warning("All Gemini models failed; falling back to deterministic raw summary.")
     return fallback_text, "raw-fallback"
 
 
