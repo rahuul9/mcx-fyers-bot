@@ -1,0 +1,6 @@
+.env
+.env.*
+token_cache.json
+__pycache__/
+*.py[cod]
+*.log

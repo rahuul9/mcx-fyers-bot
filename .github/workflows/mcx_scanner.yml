@@ -1,0 +1,69 @@
+name: MCX Mini Volatility Scanner
+
+on:
+  schedule:
+    # Monday-Friday coverage from 08:55 AM IST (03:25 UTC) to 11:55 PM IST (18:25 UTC)
+    # Split into three 5-hour sessions to stay within GitHub Actions job runtime limits
+    - cron: "25 3 * * 1-5"   # 08:55 AM - 01:55 PM IST
+    - cron: "25 8 * * 1-5"   # 01:55 PM - 06:55 PM IST
+    - cron: "25 13 * * 1-5"  # 06:55 PM - 11:55 PM IST
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: "Run one-shot --test verification instead of live scanner"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      duration_seconds:
+        description: "Live scan duration in seconds (default 18000 = 5 hours)"
+        required: false
+        default: "18000"
+        type: string
+
+concurrency:
+  group: mcx-mini-scanner
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 315
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run MCX Volatility Scanner
+        env:
+          FYERS_APP_ID: ${{ secrets.FYERS_APP_ID }}
+          FYERS_SECRET_ID: ${{ secrets.FYERS_SECRET_ID }}
+          FYERS_USERNAME: ${{ secrets.FYERS_USERNAME }}
+          FYERS_PIN: ${{ secrets.FYERS_PIN }}
+          FYERS_TOTP_SECRET: ${{ secrets.FYERS_TOTP_SECRET }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ "${{ github.event.inputs.test_mode }}" = "true" ]; then
+            python main.py --test
+          else
+            DURATION="${{ github.event.inputs.duration_seconds }}"
+            if [ -z "$DURATION" ]; then
+              DURATION="18000"
+            fi
+            python main.py --duration "$DURATION"
+          fi
