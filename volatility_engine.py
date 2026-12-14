@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import os
 import threading
@@ -130,11 +131,29 @@ def _raw_summary(sig: SignalSnapshot) -> str:
     )
 
 
-def summarize_with_gemini(sig: SignalSnapshot, api_key: Optional[str]) -> Tuple[str, str]:
-    """Summarize signal with gemini-3.5-flash-lite, returning (summary_text, source_tag)."""
+def _call_gemini(prompt: str, fallback_text: str, api_key: Optional[str]) -> Tuple[str, str]:
+    """Call gemini-3.5-flash-lite with 1 retry and deterministic fallback."""
     if not api_key:
-        return _raw_summary(sig), "raw-fallback"
+        return fallback_text, "raw-fallback"
 
+    for attempt in range(2):
+        try:
+            client = genai.Client(api_key=api_key)
+            response = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
+            text = (response.text or "").strip()
+            if text:
+                return text, GEMINI_MODEL
+        except Exception as exc:
+            logger.warning("Gemini call attempt %d failed (%s)", attempt + 1, exc)
+            if attempt == 0:
+                time.sleep(1.5)
+
+    logger.warning("Falling back to deterministic raw summary.")
+    return fallback_text, "raw-fallback"
+
+
+def summarize_with_gemini(sig: SignalSnapshot, api_key: Optional[str]) -> Tuple[str, str]:
+    """Summarize breakout signal with gemini-3.5-flash-lite, returning (summary_text, source_tag)."""
     prompt = (
         "You are an MCX commodities options analyst. Summarize this live breakout in 2 concise, "
         "factual sentences (under 55 words), noting direction, order-book alignment, and risk:\n"
@@ -145,20 +164,7 @@ def summarize_with_gemini(sig: SignalSnapshot, api_key: Optional[str]) -> Tuple[
         f"- 5-Level OBI: {sig.obi_5_pct:+.1f}%\n"
         f"- Turnover: INR {sig.turnover_cr:.2f} Cr | OI: {sig.oi:.0f} ({sig.oi_change_pct:+.2f}%)"
     )
-    for attempt in range(2):
-        try:
-            client = genai.Client(api_key=api_key)
-            response = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
-            text = (response.text or "").strip()
-            if text:
-                return text, GEMINI_MODEL
-        except Exception as exc:
-            logger.warning("Gemini summarization attempt %d failed (%s)", attempt + 1, exc)
-            if attempt == 0:
-                time.sleep(1.5)
-
-    logger.warning("Falling back to deterministic raw summary.")
-    return _raw_summary(sig), "raw-fallback"
+    return _call_gemini(prompt, _raw_summary(sig), api_key)
 
 
 def send_telegram_alert(message: str, bot_token: Optional[str] = None, chat_id: Optional[str] = None) -> dict:
@@ -217,7 +223,7 @@ def format_alert_message(
         f"📚 <b>5-Level OBI:</b> <b>{sig.obi_5_pct:+.1f}%</b>\n"
         f"💰 <b>Turnover:</b> <b>₹{sig.turnover_cr:.2f} Cr</b>\n"
         f"📌 <b>Open Interest:</b> {sig.oi:,.0f} (<b>{sig.oi_change:+,.0f}</b> / <b>{sig.oi_change_pct:+.2f}%</b>)\n\n"
-        f"🤖 <b>Summary ({summary_source}):</b>\n{summary}"
+        f"🤖 <b>Summary ({html.escape(summary_source)}):</b>\n{html.escape(summary)}"
     )
 
 
@@ -525,8 +531,218 @@ class VolatilityEngine:
     def _on_close(self, message) -> None:
         logger.warning("FyersDataSocket closed: %s", message)
 
+    def _send_startup_notification(self) -> None:
+        """Send an online heartbeat to Telegram when live scanning starts."""
+        try:
+            now_str = datetime.now(IST).strftime("%d %b %Y %H:%M:%S IST")
+            lines = [f"• <b>{u}:</b> <code>{c.symbol}</code> (exp {c.expiry_date})" for u, c in self.futures_map.items()]
+            msg = (
+                f"🟢 <b>MCX Mini Scanner Online</b>\n"
+                f"🕒 {now_str}\n\n"
+                f"📡 <b>Monitoring:</b>\n" + "\n".join(lines) + "\n\n"
+                f"🎯 <b>Auto-Alert Triggers:</b> 3m ATR ≥ {ATR_EXPANSION_THRESHOLD:.1f}x &amp; |Vol Delta| ≥ {VOLUME_DELTA_THRESHOLD_PCT:.0f}%\n"
+                f"💬 <b>On-Demand Commands:</b> /scan, /gold, /silver, /crude, /ng, or ask any question."
+            )
+            send_telegram_alert(msg)
+            logger.info("Sent Telegram startup notification.")
+        except Exception as exc:
+            logger.warning("Failed to send startup notification: %s", exc)
+
+    def _snapshot_under_lock(self, state: SymbolState, direction: Optional[str] = None) -> SignalSnapshot:
+        """Capture a thread-safe snapshot of `state` and enrich with live depth & ATM option."""
+        with self._lock:
+            bars_copy = list(state.bars)
+            cur_bar = state.current_bar
+            last_ltp = state.last_ltp
+            avg_tp = state.avg_trade_price
+            vol_today_cached = state.last_vol_today
+            oi_cached = state.current_oi
+            base_oi_cached = state.baseline_oi
+            tot_buy_cached = state.tot_buy_qty
+            tot_sell_cached = state.tot_sell_qty
+
+        bar = cur_bar or (bars_copy[-1] if bars_copy else Bar3M(0, last_ltp or 0, last_ltp or 0, last_ltp or 0, last_ltp or 0))
+        atr_14 = _compute_atr_14(bars_copy)
+        prev_close = bars_copy[-1].close if bars_copy else bar.open
+        current_tr = max(bar.high - bar.low, abs(bar.high - prev_close), abs(bar.low - prev_close))
+        atr_ratio = (current_tr / atr_14) if atr_14 > 0 else 1.0
+
+        buy_vol = bar.buy_volume
+        sell_vol = bar.sell_volume
+        total_delta_vol = buy_vol + sell_vol
+        vol_delta_pct = ((buy_vol - sell_vol) / total_delta_vol * 100.0) if total_delta_vol > 0 else 0.0
+
+        depth_data = self._fetch_depth(state.contract.symbol)
+        obi_5 = _compute_5level_obi(depth_data, fallback_buy=tot_buy_cached, fallback_sell=tot_sell_cached)
+
+        ltp = float(depth_data.get("ltp", 0) or last_ltp or bar.close)
+        atp = float(depth_data.get("atp", 0) or avg_tp or ltp)
+        vol_today = float(depth_data.get("v", 0) or vol_today_cached or 0)
+        turnover_cr = (vol_today * atp * state.contract.lot_multiplier) / 1e7
+
+        oi = float(depth_data.get("oi", 0) or oi_cached or 0)
+        base_oi = float(depth_data.get("pdoi", 0) or base_oi_cached or oi or 0)
+        oi_change = oi - base_oi
+        oi_change_pct = (oi_change / base_oi * 100.0) if base_oi > 0 else 0.0
+
+        chosen_dir = direction
+        if chosen_dir is None:
+            if abs(vol_delta_pct) >= 5.0:
+                chosen_dir = "CE" if vol_delta_pct >= 0 else "PE"
+            else:
+                chosen_dir = "CE" if (ltp >= prev_close and obi_5 >= 0) or obi_5 > 5 else "PE"
+
+        option_contract = self.resolver.resolve_atm_option(
+            underlying=state.contract.underlying,
+            spot_price=ltp,
+            option_type=chosen_dir,
+        )
+        option_ltp = self._fetch_option_ltp(option_contract.symbol)
+
+        return SignalSnapshot(
+            contract=state.contract,
+            ltp=ltp,
+            direction=chosen_dir,
+            atr_14=atr_14,
+            current_tr=current_tr,
+            atr_ratio=atr_ratio,
+            buy_vol=buy_vol,
+            sell_vol=sell_vol,
+            volume_delta_pct=vol_delta_pct,
+            obi_5_pct=obi_5,
+            turnover_cr=turnover_cr,
+            oi=oi,
+            oi_change=oi_change,
+            oi_change_pct=oi_change_pct,
+            option_contract=option_contract,
+            option_ltp=option_ltp,
+        )
+
+    def build_on_demand_report(self, underlyings: List[str], user_query: str = "") -> str:
+        """Scan requested MCX mini contracts live and return an HTML report with Gemini analysis."""
+        snapshots: List[SignalSnapshot] = []
+        for und in underlyings:
+            contract = self.futures_map.get(und)
+            if not contract:
+                continue
+            state = self.states[contract.symbol]
+            snapshots.append(self._snapshot_under_lock(state))
+
+        if not snapshots:
+            return "⚠️ No active contracts matched your request."
+
+        now_str = datetime.now(IST).strftime("%d %b %Y %H:%M:%S IST")
+        lines = [f"📊 <b>MCX Live Scan</b> — {now_str}\n"]
+        metrics_for_llm: List[str] = []
+
+        for s in snapshots:
+            opt_ltp_str = f" @ {s.option_ltp:.2f}" if s.option_ltp is not None else ""
+            bias_emoji = "🟢" if s.direction == "CE" else "🔴"
+            lines.append(
+                f"{bias_emoji} <b>{s.contract.underlying}</b> (<code>{s.contract.symbol}</code>): <b>{s.ltp:,.2f}</b>\n"
+                f"   • 3m ATR: <b>{s.atr_ratio:.2f}x</b> (TR {s.current_tr:.2f} / ATR14 {s.atr_14:.2f}) | "
+                f"Delta: <b>{s.volume_delta_pct:+.1f}%</b>\n"
+                f"   • 5L OBI: <b>{s.obi_5_pct:+.1f}%</b> | Turnover: <b>₹{s.turnover_cr:.2f} Cr</b> | "
+                f"OI: {s.oi:,.0f} (<b>{s.oi_change_pct:+.2f}%</b>)\n"
+                f"   • ATM {s.direction}: <code>{s.option_contract.symbol}</code>{opt_ltp_str}"
+            )
+            metrics_for_llm.append(
+                f"{s.contract.underlying}: LTP={s.ltp:.2f}, ATR_Ratio={s.atr_ratio:.2f}x, "
+                f"VolDelta={s.volume_delta_pct:+.1f}%, OBI={s.obi_5_pct:+.1f}%, "
+                f"Turnover=INR {s.turnover_cr:.2f} Cr, OI_Chg={s.oi_change_pct:+.2f}%, "
+                f"Bias={s.direction} ({s.option_contract.symbol})"
+            )
+
+        fallback_text = (
+            "Live scan complete. Watch symbols approaching >=1.8x 3m ATR and >=25% volume delta "
+            "with aligned 5-level OBI for high-conviction breakouts."
+        )
+        prompt = (
+            "You are an MCX commodities options analyst. Based strictly on these live market metrics, "
+            f"answer the user's request concisely in 2-4 factual sentences (under 85 words). "
+            f"Highlight strongest momentum/order-book bias and key risk.\n"
+            f"User query: {user_query or 'Give live market findings'}\n"
+            + "\n".join(metrics_for_llm)
+        )
+        analysis, source = _call_gemini(prompt, fallback_text, self.gemini_api_key)
+        lines.append(f"\n🤖 <b>Analysis ({html.escape(source)}):</b>\n{html.escape(analysis)}")
+        return "\n".join(lines)
+
+    def _handle_telegram_command(self, text: str) -> None:
+        """Parse incoming Telegram command or natural-language query and reply with live findings."""
+        q = text.strip().lower()
+        if q in ("/start", "/help", "help"):
+            help_msg = (
+                "🤖 <b>MCX Mini Bot Commands</b>\n"
+                "• /scan or /status — Live snapshot of all 4 MCX mini contracts\n"
+                "• /gold — Live Gold Mini (GOLDM) analysis\n"
+                "• /silver — Live Silver Mini (SILVERM) analysis\n"
+                "• /crude — Live Crude Oil Mini (CRUDEOILM) analysis\n"
+                "• /ng — Live Natural Gas Mini (NATGASMINI) analysis\n"
+                "• Or send any question (e.g. <i>\"how is crude looking?\"</i>)"
+            )
+            send_telegram_alert(help_msg)
+            return
+
+        targets: List[str] = []
+        if "/gold" in q or "gold" in q:
+            targets.append("GOLDM")
+        if "/silver" in q or "silver" in q:
+            targets.append("SILVERM")
+        if "/crude" in q or "crude" in q or "oil" in q:
+            targets.append("CRUDEOILM")
+        if "/ng" in q or "natgas" in q or "natural gas" in q or q == "gas":
+            targets.append("NATGASMINI")
+
+        if not targets or "/scan" in q or "/status" in q or "/all" in q:
+            targets = list(self.futures_map.keys())
+
+        report = self.build_on_demand_report(targets, user_query=text.strip())
+        send_telegram_alert(report)
+
+    def _telegram_command_loop(self) -> None:
+        """Poll Telegram getUpdates for interactive on-demand scan requests from TELEGRAM_CHAT_ID."""
+        token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        allowed_chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+        if not token or not allowed_chat_id:
+            return
+
+        url = f"https://api.telegram.org/bot{token}/getUpdates"
+        offset: Optional[int] = None
+        startup_epoch = time.time()
+
+        while not self._stop_event.is_set():
+            try:
+                params: Dict[str, object] = {"timeout": 15, "allowed_updates": ["message"]}
+                if offset is not None:
+                    params["offset"] = offset
+                resp = requests.get(url, params=params, timeout=22)
+                if resp.status_code != 200:
+                    time.sleep(3)
+                    continue
+                payload = resp.json()
+                for update in payload.get("result", []):
+                    offset = int(update["update_id"]) + 1
+                    msg = update.get("message") or {}
+                    chat_id = str(msg.get("chat", {}).get("id", ""))
+                    msg_date = int(msg.get("date", 0) or 0)
+                    text = (msg.get("text") or "").strip()
+                    if chat_id != allowed_chat_id or not text:
+                        continue
+                    # Ignore stale queued messages older than 2 minutes before startup
+                    if msg_date < startup_epoch - 120:
+                        continue
+                    logger.info("Processing Telegram command from %s: %s", chat_id, text)
+                    self._handle_telegram_command(text)
+            except requests.RequestException as exc:
+                logger.debug("Telegram getUpdates polling transient error: %s", exc)
+                time.sleep(3)
+            except Exception as exc:
+                logger.warning("Telegram command loop error: %s", exc)
+                time.sleep(3)
+
     def start(self, duration_seconds: int = 0) -> None:
-        """Start streaming live ticks until duration_seconds elapses or 23:56 IST."""
+        """Start streaming live ticks and listening for Telegram commands until duration_seconds or 23:56 IST."""
         self.seed_baselines()
         self._socket = data_ws.FyersDataSocket(
             access_token=self.ws_access_token,
@@ -539,6 +755,10 @@ class VolatilityEngine:
         )
         ws_thread = threading.Thread(target=self._socket.connect, daemon=True)
         ws_thread.start()
+
+        self._send_startup_notification()
+        tg_thread = threading.Thread(target=self._telegram_command_loop, daemon=True)
+        tg_thread.start()
 
         start_mono = time.monotonic()
         try:
