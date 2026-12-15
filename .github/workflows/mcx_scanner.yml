@@ -2,11 +2,13 @@ name: MCX Mini Volatility Scanner
 
 on:
   schedule:
-    # Monday-Friday coverage from 08:55 AM IST (03:25 UTC) to 11:55 PM IST (18:25 UTC)
-    # Split into three 5h30m sessions (30m overlap buffer for GitHub cron delays) within GitHub's 6h limit
-    - cron: "25 3 * * 1-5"   # 08:55 AM - 02:25 PM IST (handed over at ~01:55 PM)
-    - cron: "25 8 * * 1-5"   # 01:55 PM - 07:25 PM IST (handed over at ~06:55 PM)
-    - cron: "25 13 * * 1-5"  # 06:55 PM - 11:56 PM IST (auto-stops at market close)
+    # Odd minutes avoid congested GitHub cron buckets (:00/:15/:25/:30/:45); 37 3 is a morning backup
+    - cron: "17 3 * * 1-5"   # 08:47 AM IST
+    - cron: "37 3 * * 1-5"   # 09:07 AM IST (backup if 08:47 slot is dropped by GitHub)
+    - cron: "17 8 * * 1-5"   # 01:47 PM IST
+    - cron: "17 13 * * 1-5"  # 06:47 PM IST (auto-stops at 23:56 IST)
+  repository_dispatch:
+    types: [start-scanner]
   workflow_dispatch:
     inputs:
       test_mode:
@@ -25,7 +27,7 @@ on:
 
 concurrency:
   group: mcx-mini-scanner
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 jobs:
   scan:

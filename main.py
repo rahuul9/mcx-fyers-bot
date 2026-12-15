@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import logging
 import sys
 
 from fyers_auto_auth import get_fyers_client, get_ws_access_token, load_env
+
+IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 from mcx_symbol_resolver import MCXSymbolResolver, trading_days_remaining
 from volatility_engine import (
     VolatilityEngine,
@@ -70,6 +73,12 @@ def run_test() -> int:
 def run_live(duration_seconds: int = 0) -> int:
     """Run the live MCX mini volatility WebSocket scanner."""
     load_env()
+    now_ist = datetime.now(IST)
+    if (now_ist.hour < 8 or (now_ist.hour == 8 and now_ist.minute < 30)) or (
+        now_ist.hour == 23 and now_ist.minute >= 56
+    ):
+        logger.info("MCX market is closed (%s IST); skipping live scan.", now_ist.strftime("%H:%M"))
+        return 0
     fyers_client = get_fyers_client()
     ws_token = get_ws_access_token()
     resolver = MCXSymbolResolver()
