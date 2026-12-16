@@ -13,9 +13,9 @@ IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 from mcx_symbol_resolver import MCXSymbolResolver, trading_days_remaining
 from volatility_engine import (
     VolatilityEngine,
-    format_alert_message,
+    format_exact_call_message,
     send_telegram_alert,
-    summarize_with_gemini,
+    summarize_trade_why,
 )
 
 logging.basicConfig(
@@ -56,15 +56,15 @@ def run_test() -> int:
         snapshot.contract.symbol,
         snapshot.ltp,
         snapshot.score,
-        snapshot.final_call,
+        snapshot.confirmation_label,
         snapshot.option_health.spread_pct,
         snapshot.news.bias,
         snapshot.option_health.contract.symbol,
     )
 
     logger.info("=== [4/4] Generating Gemini summary and sending Telegram test alert ===")
-    summary, source = summarize_with_gemini(snapshot, engine.gemini_api_key)
-    message = format_alert_message(snapshot, summary, source, is_test=True)
+    why_text = summarize_trade_why(snapshot, engine.gemini_api_key)
+    message = format_exact_call_message(snapshot, why_text, is_test=True)
     tg_resp = send_telegram_alert(message)
     logger.info("Telegram test alert delivered! message_id=%s", tg_resp.get("result", {}).get("message_id"))
     return 0

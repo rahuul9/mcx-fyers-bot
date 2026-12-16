@@ -13,14 +13,12 @@ import requests
 
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 MCX_CSV_URL = "https://public.fyers.in/sym_details/MCX_COM.csv"
-TARGET_UNDERLYINGS = ("GOLDM", "SILVERM", "CRUDEOILM", "NATGASMINI")
+TARGET_UNDERLYINGS = ("GOLDM", "SILVERM")
 
 # Actual contract unit multipliers per 1 MCX mini lot (price quote unit -> INR value)
 MCX_LOT_MULTIPLIERS: Dict[str, int] = {
-    "GOLDM": 10,       # 100g contract quoted per 10g
-    "SILVERM": 5,      # 5kg contract quoted per 1kg
-    "CRUDEOILM": 10,   # 10 bbl contract quoted per 1 bbl
-    "NATGASMINI": 250, # 250 mmBtu contract quoted per 1 mmBtu
+    "GOLDM": 10,   # 100g contract quoted per 10g
+    "SILVERM": 5,  # 5kg contract quoted per 1kg
 }
 
 FUTURES_ROLL_DAYS = 3
