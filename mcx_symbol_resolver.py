@@ -1,4 +1,4 @@
-"""MCX Mini Futures & Options contract resolver using FYERS MCX_COM.csv master."""
+"""MCX Mini & NSE NIFTY Futures/Options contract resolver using FYERS CSV masters."""
 
 from __future__ import annotations
 
@@ -13,9 +13,12 @@ import requests
 
 IST = timezone(timedelta(hours=5, minutes=30), name="IST")
 MCX_CSV_URL = "https://public.fyers.in/sym_details/MCX_COM.csv"
-TARGET_UNDERLYINGS = ("GOLDM", "SILVERM")
+NSE_CSV_URL = "https://public.fyers.in/sym_details/NSE_FO.csv"
+MCX_UNDERLYINGS = ("GOLDM", "SILVERM")
+NSE_UNDERLYINGS = ("NIFTY",)
+TARGET_UNDERLYINGS = ("GOLDM", "SILVERM", "NIFTY")
 
-# Actual contract unit multipliers per 1 MCX mini lot (price quote unit -> INR value)
+# Actual contract unit multipliers per 1 lot (for INR P&L and turnover)
 MCX_LOT_MULTIPLIERS: Dict[str, int] = {
     "GOLDM": 10,   # 100g contract quoted per 10g
     "SILVERM": 5,  # 5kg contract quoted per 1kg
@@ -29,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class MCXContract:
-    """Represents a single MCX futures or option contract from FYERS symbol master."""
+    """Represents a single MCX or NSE F&O futures/option contract from FYERS symbol master."""
 
     symbol: str
     underlying: str
@@ -56,17 +59,17 @@ def trading_days_remaining(expiry_date: date, today: Optional[date] = None) -> i
 
 
 class MCXSymbolResolver:
-    """Downloads and resolves near-month MCX mini futures and ATM CE/PE option contracts."""
+    """Downloads and resolves near-month futures and ATM/ITM options for GOLDM, SILVERM, and NIFTY."""
 
-    def __init__(self, csv_url: str = MCX_CSV_URL) -> None:
+    def __init__(self, csv_url: str = MCX_CSV_URL, nse_csv_url: str = NSE_CSV_URL) -> None:
         self.csv_url = csv_url
+        self.nse_csv_url = nse_csv_url
         self._contracts: List[MCXContract] = []
         self._loaded_date: Optional[date] = None
 
-    def refresh(self) -> None:
-        """Download and parse MCX_COM.csv for target MCX mini underlyings."""
-        logger.info("Downloading MCX symbol master from %s", self.csv_url)
-        resp = requests.get(self.csv_url, timeout=30)
+    def _parse_csv(self, url: str, allowed_underlyings: Tuple[str, ...], is_nse: bool = False) -> List[MCXContract]:
+        logger.info("Downloading symbol master from %s", url)
+        resp = requests.get(url, timeout=30)
         resp.raise_for_status()
 
         contracts: List[MCXContract] = []
@@ -75,7 +78,7 @@ class MCXSymbolResolver:
             if len(row) < 17:
                 continue
             underlying = row[13].strip()
-            if underlying not in TARGET_UNDERLYINGS:
+            if underlying not in allowed_underlyings:
                 continue
 
             symbol = row[9].strip()
@@ -90,6 +93,7 @@ class MCXSymbolResolver:
                 expiry_date = datetime.fromtimestamp(expiry_epoch, IST).date()
                 strike = float(row[15].strip())
                 tick_size = float(row[4].strip() or 0.05)
+                lot_size = int(float(row[3].strip() or 1)) if is_nse else MCX_LOT_MULTIPLIERS[underlying]
             except (ValueError, OSError):
                 continue
 
@@ -102,13 +106,23 @@ class MCXSymbolResolver:
                     strike=strike,
                     option_type=opt_type,
                     tick_size=tick_size,
-                    lot_multiplier=MCX_LOT_MULTIPLIERS[underlying],
+                    lot_multiplier=lot_size,
                 )
             )
+        return contracts
 
-        self._contracts = contracts
+    def refresh(self) -> None:
+        """Download and parse MCX_COM.csv (GOLDM/SILVERM) and NSE_FO.csv (NIFTY)."""
+        mcx_contracts = self._parse_csv(self.csv_url, MCX_UNDERLYINGS, is_nse=False)
+        nse_contracts = self._parse_csv(self.nse_csv_url, NSE_UNDERLYINGS, is_nse=True)
+        self._contracts = mcx_contracts + nse_contracts
         self._loaded_date = datetime.now(IST).date()
-        logger.info("Loaded %d MCX mini contracts across %s", len(contracts), ", ".join(TARGET_UNDERLYINGS))
+        logger.info(
+            "Loaded %d contracts (%d MCX Gold/Silver, %d NSE NIFTY)",
+            len(self._contracts),
+            len(mcx_contracts),
+            len(nse_contracts),
+        )
 
     def _ensure_loaded(self) -> None:
         today = datetime.now(IST).date()

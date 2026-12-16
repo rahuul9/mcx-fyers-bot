@@ -22,12 +22,14 @@ URGENT_MAX_AGE_SECONDS = 5400  # 90 minutes freshness window for urgent pre-aler
 GOOGLE_NEWS_QUERIES: Dict[str, str] = {
     "GOLDM": '("gold price" OR "COMEX gold" OR "MCX gold" OR "spot gold" OR "Fed rate" gold) when:1d',
     "SILVERM": '("silver price" OR "COMEX silver" OR "MCX silver" OR "spot silver") when:1d',
+    "NIFTY": '("Nifty 50" OR "Sensex" OR "Gift Nifty" OR "RBI" OR "FII") market when:1d',
 }
 
-YAHOO_SYMBOLS = "GC=F,SI=F,DX-Y.NYB"
+YAHOO_SYMBOLS = "GC=F,SI=F,DX-Y.NYB,^NSEI,^GSPC,^IXIC"
 YAHOO_KEYWORDS: Dict[str, Tuple[str, ...]] = {
     "GOLDM": ("gold", "bullion", "xau", "fed", "fomc", "inflation", "dollar"),
     "SILVERM": ("silver", "xag", "bullion", "industrial metal"),
+    "NIFTY": ("nifty", "india", "sensex", "rbi", "s&p 500", "nasdaq", "wall street", "fed"),
 }
 
 NOISE_KEYWORDS: Tuple[str, ...] = (
@@ -60,7 +62,7 @@ HIGH_IMPACT_TRIGGERS: Tuple[str, ...] = (
     "fed ", "fomc", "powell", "cpi", "inflation", "rate cut", "rate hike", "payrolls", "nfp",
     "tariff", "tariffs", "war ", "missile", "airstrike", "ceasefire", "sanctions",
     "surge", "plunge", "crash", "record high", "all-time high", "margin hike", "squeeze",
-    "rbi", "import duty", "flash crash",
+    "rbi", "repo rate", "budget", "sebi", "fii", "import duty", "flash crash", "circuit",
 )
 
 
@@ -270,7 +272,7 @@ class NewsSentimentFetcher:
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     fetcher = NewsSentimentFetcher()
-    for und in ("GOLDM", "SILVERM"):
+    for und in ("GOLDM", "SILVERM", "NIFTY"):
         s = fetcher.get_sentiment(und)
         print(f"{und:8s} -> {s.bias:8s} ({s.score:+.2f}) confirmed={s.is_confirmed_news} urgent={s.urgent_headline!r}")
         print(f"  Top: {s.top_headline}")

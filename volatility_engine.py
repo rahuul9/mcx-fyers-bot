@@ -1,4 +1,4 @@
-"""Gold Mini & Silver Mini V3 Backend Analysis, News-Confirmed Options & Daily Brief Engine."""
+"""Professional NIFTY, Gold Mini & Silver Mini Option Engine (₹2,000-₹3,000/Day Target & Risk Guard)."""
 
 from __future__ import annotations
 
@@ -32,6 +32,11 @@ VOLUME_DELTA_THRESHOLD_PCT = 25.0
 SHOCK_ATR_THRESHOLD = 2.6
 CONFIRMED_MIN_SCORE = 7.5
 DEFAULT_COOLDOWN_SECONDS = 300
+NIFTY_SPOT_SYMBOL = "NSE:NIFTY50-INDEX"
+INDIA_VIX_SYMBOL = "NSE:INDIAVIX-INDEX"
+DAILY_PROFIT_GOAL_INR = 2500.0
+DAILY_MAX_LOSS_INR = -2800.0
+DAILY_MAX_SL_COUNT = 2
 GEMINI_MODELS = ("gemini-4-hydrogen", "gemini-3.5-flash", "gemini-3.5-flash-lite")
 
 logger = logging.getLogger(__name__)
@@ -52,8 +57,21 @@ class Bar:
 
 
 @dataclass
+class NiftyChainContext:
+    """Live NIFTY Option Chain PCR, VIX, and Call/Put OI resistance/support walls."""
+
+    spot_ltp: float = 0.0
+    pcr: float = 1.0
+    vix: float = 0.0
+    vix_chg_pct: float = 0.0
+    call_wall_strike: float = 0.0
+    put_wall_strike: float = 0.0
+    fetched_at: float = 0.0
+
+
+@dataclass
 class SymbolState:
-    """Tracks multi-timeframe bars, order flow, key levels, OI, and alert cooldowns."""
+    """Tracks multi-timeframe bars, order flow, key levels, OI, and cooldowns."""
 
     contract: MCXContract
     bars_3m: Deque[Bar] = field(default_factory=lambda: deque(maxlen=60))
@@ -63,6 +81,7 @@ class SymbolState:
     current_bar_15m: Optional[Bar] = None
     current_bar_1h: Optional[Bar] = None
     last_ltp: Optional[float] = None
+    spot_ltp: Optional[float] = None
     last_vol_today: Optional[float] = None
     last_bid: float = 0.0
     last_ask: float = 0.0
@@ -98,7 +117,7 @@ class OptionHealth:
 
 @dataclass
 class TradePlan:
-    """Exact option and futures Entry, SL, Target 1, Target 2."""
+    """Exact option & futures Entry, SL, Target 1, Target 2 + estimated 1-Lot INR P&L."""
 
     entry_fut: float
     sl_fut: float
@@ -108,14 +127,19 @@ class TradePlan:
     opt_sl: Optional[float]
     opt_t1: Optional[float]
     opt_t2: Optional[float]
+    lot_qty: int
+    sl_inr: Optional[float]
+    t1_inr: Optional[float]
+    t2_inr: Optional[float]
 
 
 @dataclass
 class SignalSnapshot:
-    """Full backend multi-technique evaluation for GOLDM or SILVERM."""
+    """Full backend multi-technique evaluation for NIFTY, GOLDM, or SILVERM."""
 
     contract: MCXContract
     ltp: float
+    strike_ref_price: float
     direction: str  # "CE" or "PE"
     atr_14: float
     current_tr: float
@@ -135,13 +159,14 @@ class SignalSnapshot:
     trade_plan: TradePlan
     score: float
     is_confirmed: bool
-    confirmation_label: str  # "CONFIRMED NEWS + CHART" / "HIGH-CONFIDENCE SETUP" / "WAIT"
+    confirmation_label: str
     blocked_reason: Optional[str]
+    pcr_note: str = ""
 
 
 @dataclass
 class TrackedSignal:
-    """Tracks live outcome (T1/T2/SL) during the session."""
+    """Tracks live outcome (T1/T2/SL) and estimated 1-lot INR P&L during the day."""
 
     signal_id: int
     created_ist: str
@@ -154,8 +179,12 @@ class TrackedSignal:
     sl_fut: float
     t1_fut: float
     t2_fut: float
+    sl_inr_est: float
+    t1_inr_est: float
+    t2_inr_est: float
     status: str = "OPEN"
     t1_announced: bool = False
+    realized_inr: float = 0.0
 
 
 def _compute_atr_14(bars: List[Bar]) -> float:
@@ -260,6 +289,31 @@ def _round_tick(price: float, tick_size: float) -> float:
     return round(round(price / tick_size) * tick_size, 2)
 
 
+def _is_market_window(underlying: str, for_trade: bool, now_ist: Optional[datetime] = None) -> Tuple[bool, str]:
+    """Check whether `underlying` is currently inside its active exchange / safe entry hours."""
+    now = now_ist or datetime.now(IST)
+    if now.weekday() >= 5:
+        return False, "Weekend market closed"
+    hhmm = now.hour * 60 + now.minute
+
+    if underlying == "NIFTY":
+        if hhmm < 9 * 60 + 15 or hhmm > 15 * 60 + 30:
+            return False, "NSE NIFTY closed (hours 09:15-15:30 IST)"
+        if for_trade:
+            if hhmm < 9 * 60 + 20:
+                return False, "Waiting for 09:20 IST opening settle"
+            if hhmm >= 15 * 60 + 10:
+                return False, "Late NSE close window (after 15:10 IST)"
+        return True, ""
+
+    # MCX GOLDM / SILVERM
+    if hhmm < 9 * 60 or hhmm > 23 * 60 + 55:
+        return False, "MCX closed (hours 09:00-23:55 IST)"
+    if for_trade and hhmm >= 23 * 60 + 10:
+        return False, "Late-night MCX close window (after 23:10 IST)"
+    return True, ""
+
+
 def _call_gemini(prompt: str, fallback_text: str, api_key: Optional[str]) -> Tuple[str, str]:
     """Call strongest available Gemini model with low-latency config and cascading fallbacks."""
     if not api_key:
@@ -282,22 +336,18 @@ def _call_gemini(prompt: str, fallback_text: str, api_key: Optional[str]) -> Tup
 
 
 def summarize_trade_why(sig: SignalSnapshot, api_key: Optional[str]) -> str:
-    """Return a single crisp plain-English reason combining chart, OI, and news."""
-    news_part = (
-        f"{sig.news.bias.title()} news"
-        if sig.news.bias != "NEUTRAL"
-        else "quiet/neutral news"
-    )
+    """Return a single crisp plain-English reason combining chart, OI, PCR, and news."""
+    news_part = f"{sig.news.bias.title()} news" if sig.news.bias != "NEUTRAL" else "neutral news"
     fallback = (
-        f"15m {sig.trend_15m} & 1H {sig.trend_1h} trend aligned with {sig.oi_quadrant}, "
-        f"strong order flow, and {news_part}."
+        f"15m {sig.trend_15m} & 1H {sig.trend_1h} trend aligned with {sig.oi_quadrant}"
+        f"{', ' + sig.pcr_note if sig.pcr_note else ''}, and {news_part}."
     )
     prompt = (
         "Write ONE short, ultra-simple plain-English sentence (max 22 words, no jargon dump, no numbers list) "
-        "explaining why this Gold/Silver trade is confirmed based on chart, OI, and news:\n"
-        f"- Trade: {sig.contract.underlying} {sig.direction} ({sig.confirmation_label})\n"
+        "explaining why this trade setup makes sense for a ₹2,000-₹3,000/day disciplined trader:\n"
+        f"- Instrument: {sig.contract.underlying} {sig.direction} ({sig.confirmation_label})\n"
         f"- 15m/1H Trend: {sig.trend_15m}/{sig.trend_1h} | VWAP aligned | RSI {sig.rsi_15m:.0f} | Level: {sig.key_level_tag}\n"
-        f"- OI: {sig.oi_quadrant} | News: {sig.news.bias} — {sig.news.top_headline}"
+        f"- OI: {sig.oi_quadrant} {sig.pcr_note} | News: {sig.news.bias} — {sig.news.top_headline}"
     )
     text, _ = _call_gemini(prompt, fallback, api_key)
     return text
@@ -335,7 +385,7 @@ def send_telegram_alert(message: str, bot_token: Optional[str] = None, chat_id: 
 
 
 def format_exact_call_message(sig: SignalSnapshot, why_text: str, is_test: bool = False) -> str:
-    """Ultra-clean Telegram message: exact Option Call/Put, Expiry, Entry/SL/Targets, and 1-line Why."""
+    """Ultra-clean Telegram message: exact Call/Put, Expiry, Entry/SL/T1/T2 with 1-Lot INR P&L."""
     opt = sig.option_health
     tp = sig.trade_plan
     badge = "🧪 [TEST] " if is_test else ""
@@ -351,10 +401,14 @@ def format_exact_call_message(sig: SignalSnapshot, why_text: str, is_test: bool 
         status_line = f"{badge}{emoji} <b>{sig.contract.underlying} — {action}</b> [{sig.confirmation_label}]"
         extra = ""
 
-    entry_opt = f"~₹{tp.opt_entry:,.1f}" if tp.opt_entry is not None else "Check Market Price"
-    sl_opt = f"₹{tp.opt_sl:,.1f}" if tp.opt_sl is not None else "Follow Fut SL"
-    t1_opt = f"₹{tp.opt_t1:,.1f}" if tp.opt_t1 is not None else "Follow Fut T1"
-    t2_opt = f"₹{tp.opt_t2:,.1f}" if tp.opt_t2 is not None else "Follow Fut T2"
+    entry_opt = f"~₹{tp.opt_entry:,.1f} <i>(1 Lot = {tp.lot_qty})</i>" if tp.opt_entry is not None else "Check Market"
+    sl_pnl = f"-₹{abs(tp.sl_inr):,.0f}" if tp.sl_inr is not None else ""
+    t1_pnl = f"+₹{tp.t1_inr:,.0f}" if tp.t1_inr is not None else ""
+    t2_pnl = f"+₹{tp.t2_inr:,.0f}" if tp.t2_inr is not None else ""
+
+    sl_opt = f"₹{tp.opt_sl:,.1f} ({sl_pnl} | Fut {tp.sl_fut:g})" if tp.opt_sl is not None else f"Fut {tp.sl_fut:g}"
+    t1_opt = f"₹{tp.opt_t1:,.1f} ({t1_pnl} | Fut {tp.t1_fut:g})" if tp.opt_t1 is not None else f"Fut {tp.t1_fut:g}"
+    t2_opt = f"₹{tp.opt_t2:,.1f} ({t2_pnl} | Fut {tp.t2_fut:g})" if tp.opt_t2 is not None else f"Fut {tp.t2_fut:g}"
 
     news_line = (
         f"\n📰 <b>News ({sig.news.bias}):</b> <i>{html.escape(sig.news.top_headline[:110])}</i>"
@@ -368,16 +422,16 @@ def format_exact_call_message(sig: SignalSnapshot, why_text: str, is_test: bool 
         f"📌 <b>Contract:</b> <code>{opt.contract.symbol}</code>\n"
         f"📅 <b>Expiry:</b> <b>{expiry_str}</b> | Strike: <b>{opt.contract.strike:g} {sig.direction}</b> ({strike_label})\n\n"
         f"💰 <b>Entry:</b> {entry_opt}\n"
-        f"🛑 <b>Stop-Loss:</b> {sl_opt} <i>(Fut {tp.sl_fut:g})</i>\n"
-        f"🎯 <b>Target 1:</b> {t1_opt} <i>(Fut {tp.t1_fut:g})</i>\n"
-        f"🎯 <b>Target 2:</b> {t2_opt} <i>(Fut {tp.t2_fut:g})</i>\n\n"
+        f"🛑 <b>Stop-Loss:</b> {sl_opt}\n"
+        f"🎯 <b>Target 1:</b> {t1_opt} <i>(Book 50% / Lock Goal)</i>\n"
+        f"🎯 <b>Target 2:</b> {t2_opt}\n\n"
         f"💡 <b>Why:</b> {html.escape(why_text)}"
         f"{news_line}"
     )
 
 
 class VolatilityEngine:
-    """Backend multi-technique analyzer for Gold Mini & Silver Mini with strict Telegram gating."""
+    """Backend multi-technique analyzer for NIFTY, GOLDM & SILVERM with ₹2,000-₹3,000/day risk guard."""
 
     def __init__(
         self,
@@ -405,7 +459,20 @@ class VolatilityEngine:
         self.tracked_signals: List[TrackedSignal] = []
         self._next_signal_id = 1
         self._seen_urgent_news: Set[str] = set()
-        self._sent_daily_slots: Set[str] = set()  # e.g. "2026-12-16:morning"
+        self._sent_daily_slots: Set[str] = set()
+        self._nifty_chain = NiftyChainContext()
+        self._daily_realized_inr: float = 0.0
+        self._daily_sl_count: int = 0
+        self._daily_goal_paused: bool = False
+        self._daily_guard_date: str = datetime.now(IST).strftime("%Y-%m-%d")
+
+    def _reset_daily_guard_if_new_day(self) -> None:
+        today = datetime.now(IST).strftime("%Y-%m-%d")
+        if today != self._daily_guard_date:
+            self._daily_guard_date = today
+            self._daily_realized_inr = 0.0
+            self._daily_sl_count = 0
+            self._daily_goal_paused = False
 
     def _fetch_history_paced(self, symbol: str, resolution: str, days_back: int) -> List[list]:
         now_ist = datetime.now(IST)
@@ -432,8 +499,59 @@ class VolatilityEngine:
                 time.sleep(0.5)
         return []
 
+    def _refresh_nifty_chain(self, force: bool = False) -> NiftyChainContext:
+        now = time.monotonic()
+        if not force and (now - self._nifty_chain.fetched_at) < 120.0 and self._nifty_chain.spot_ltp > 0:
+            return self._nifty_chain
+        try:
+            resp = self.fyers.optionchain({"symbol": NIFTY_SPOT_SYMBOL, "strikecount": 6, "timestamp": ""})
+            data = resp.get("data") or {}
+            call_oi = float(data.get("callOi", 0) or 0)
+            put_oi = float(data.get("putOi", 0) or 0)
+            pcr = (put_oi / call_oi) if call_oi > 0 else 1.0
+            vix_d = data.get("indiavixData") or {}
+            vix = float(vix_d.get("ltp", 0) or 0)
+            vix_chg_pct = float(vix_d.get("ltpchp", 0) or 0)
+
+            spot_ltp = self._nifty_chain.spot_ltp
+            max_call_oi = -1.0
+            max_put_oi = -1.0
+            call_wall = 0.0
+            put_wall = 0.0
+            for item in data.get("optionsChain") or []:
+                otype = item.get("option_type")
+                if item.get("symbol") == NIFTY_SPOT_SYMBOL:
+                    spot_ltp = float(item.get("ltp", 0) or spot_ltp or 0)
+                elif otype == "CE":
+                    oi_val = float(item.get("oi", 0) or 0)
+                    if oi_val > max_call_oi:
+                        max_call_oi = oi_val
+                        call_wall = float(item.get("strike_price", 0) or 0)
+                elif otype == "PE":
+                    oi_val = float(item.get("oi", 0) or 0)
+                    if oi_val > max_put_oi:
+                        max_put_oi = oi_val
+                        put_wall = float(item.get("strike_price", 0) or 0)
+
+            self._nifty_chain = NiftyChainContext(
+                spot_ltp=spot_ltp,
+                pcr=pcr,
+                vix=vix,
+                vix_chg_pct=vix_chg_pct,
+                call_wall_strike=call_wall,
+                put_wall_strike=put_wall,
+                fetched_at=now,
+            )
+            nifty_fut = self.futures_map.get("NIFTY")
+            if nifty_fut and nifty_fut.symbol in self.states and spot_ltp > 0:
+                self.states[nifty_fut.symbol].spot_ltp = spot_ltp
+        except Exception as exc:
+            logger.warning("NIFTY optionchain fetch failed: %s", exc)
+        return self._nifty_chain
+
     def seed_baselines(self) -> None:
-        """Seed 3m, 15m, 1h, and Daily candles + live depth/OI for GOLDM & SILVERM."""
+        """Seed 3m, 15m, 1h, and Daily candles + depth/OI for NIFTY, GOLDM, and SILVERM."""
+        self._refresh_nifty_chain(force=True)
         for symbol, state in self.states.items():
             for res, days, target_dq, max_bars in (
                 ("3", 4, state.bars_3m, 45),
@@ -492,9 +610,9 @@ class VolatilityEngine:
             logger.warning("Depth fetch failed for %s: %s", symbol, exc)
             return {}
 
-    def _select_best_option(self, underlying: str, ltp: float, direction: str) -> OptionHealth:
+    def _select_best_option(self, underlying: str, ref_price: float, direction: str) -> OptionHealth:
         """Select ATM normally, switching to 1-Step ITM when <= 5 trading days remain or spread is wide."""
-        atm, itm1 = self.resolver.resolve_option_candidates(underlying, ltp, direction)
+        atm, itm1 = self.resolver.resolve_option_candidates(underlying, ref_price, direction)
         symbols_query = atm.symbol if atm.symbol == itm1.symbol else f"{atm.symbol},{itm1.symbol}"
 
         quote_map: Dict[str, dict] = {}
@@ -548,27 +666,49 @@ class VolatilityEngine:
         tick_size: float,
         opt: OptionHealth,
     ) -> TradePlan:
+        """Size SL/T1/T2 cleanly around 1-lot ₹2,000-₹3,000 daily profit target & controlled risk."""
+        lot_qty = max(1, opt.contract.lot_multiplier)
         atr_safe = atr_14 if atr_14 > 0 else max(tick_size * 5.0, ltp * 0.002)
+
+        # Ensure risk unit is realistic for both NIFTY (spot/fut pts) and MCX
         if direction == "CE":
-            sl_fut = _round_tick(min(bar.low, ltp - atr_safe * 1.1), tick_size)
-            risk = max(ltp - sl_fut, atr_safe * 0.8)
-            t1_fut = _round_tick(ltp + 1.5 * risk, tick_size)
-            t2_fut = _round_tick(ltp + 2.5 * risk, tick_size)
+            sl_fut = _round_tick(min(bar.low, ltp - atr_safe * 1.15), tick_size)
+            risk_fut = max(ltp - sl_fut, atr_safe * 0.9)
         else:
-            sl_fut = _round_tick(max(bar.high, ltp + atr_safe * 1.1), tick_size)
-            risk = max(sl_fut - ltp, atr_safe * 0.8)
-            t1_fut = _round_tick(ltp - 1.5 * risk, tick_size)
-            t2_fut = _round_tick(ltp - 2.5 * risk, tick_size)
+            sl_fut = _round_tick(max(bar.high, ltp + atr_safe * 1.15), tick_size)
+            risk_fut = max(sl_fut - ltp, atr_safe * 0.9)
+
+        # Calibrate T1 (~₹2,000/lot where achievable within 2.5R) & T2 (~₹3,000/lot)
+        opt_tick = opt.contract.tick_size or 0.05
+        opt_risk_raw = risk_fut * opt.delta_est
+        goal_t1_pts = 2100.0 / lot_qty
+        goal_t2_pts = 3000.0 / lot_qty
+
+        t1_opt_pts = min(max(opt_risk_raw * 1.5, goal_t1_pts), opt_risk_raw * 2.5)
+        t2_opt_pts = min(max(opt_risk_raw * 2.3, goal_t2_pts), opt_risk_raw * 3.5)
+
+        t1_fut_move = t1_opt_pts / opt.delta_est
+        t2_fut_move = t2_opt_pts / opt.delta_est
+        if direction == "CE":
+            t1_fut = _round_tick(ltp + t1_fut_move, tick_size)
+            t2_fut = _round_tick(ltp + t2_fut_move, tick_size)
+        else:
+            t1_fut = _round_tick(ltp - t1_fut_move, tick_size)
+            t2_fut = _round_tick(ltp - t2_fut_move, tick_size)
 
         if opt.ltp is not None and opt.ltp > 0:
-            opt_tick = opt.contract.tick_size or 0.5
-            opt_risk = risk * opt.delta_est
-            opt_sl = max(opt_tick, _round_tick(opt.ltp - opt_risk, opt_tick))
-            opt_t1 = _round_tick(opt.ltp + 1.5 * opt_risk, opt_tick)
-            opt_t2 = _round_tick(opt.ltp + 2.5 * opt_risk, opt_tick)
             opt_entry = opt.ltp
+            opt_sl = max(opt_tick, _round_tick(opt.ltp - opt_risk_raw, opt_tick))
+            opt_t1 = _round_tick(opt.ltp + t1_opt_pts, opt_tick)
+            opt_t2 = _round_tick(opt.ltp + t2_opt_pts, opt_tick)
+            sl_inr = (opt_sl - opt_entry) * lot_qty
+            t1_inr = (opt_t1 - opt_entry) * lot_qty
+            t2_inr = (opt_t2 - opt_entry) * lot_qty
         else:
             opt_entry = opt_sl = opt_t1 = opt_t2 = None
+            sl_inr = -risk_fut * opt.delta_est * lot_qty
+            t1_inr = t1_opt_pts * lot_qty
+            t2_inr = t2_opt_pts * lot_qty
 
         return TradePlan(
             entry_fut=_round_tick(ltp, tick_size),
@@ -579,11 +719,17 @@ class VolatilityEngine:
             opt_sl=opt_sl,
             opt_t1=opt_t1,
             opt_t2=opt_t2,
+            lot_qty=lot_qty,
+            sl_inr=sl_inr,
+            t1_inr=t1_inr,
+            t2_inr=t2_inr,
         )
 
     def _evaluate_confluence(
         self,
+        underlying: str,
         direction: str,
+        ref_price: float,
         atr_ratio: float,
         vol_delta_pct: float,
         obi_5_pct: float,
@@ -596,12 +742,12 @@ class VolatilityEngine:
         oi_quadrant: str,
         news: NewsSentiment,
         opt: OptionHealth,
-        now_ist: Optional[datetime] = None,
-    ) -> Tuple[float, bool, str, Optional[str]]:
-        """Run full backend scoring & strict confirmation gating."""
-        now = now_ist or datetime.now(IST)
-        hhmm = now.hour * 60 + now.minute
+        nifty_ctx: Optional[NiftyChainContext] = None,
+    ) -> Tuple[float, bool, str, Optional[str], str]:
+        """Run full backend scoring & strict confirmation gating for NIFTY, GOLDM & SILVERM."""
+        mkt_ok, mkt_reason = _is_market_window(underlying, for_trade=True)
         score = 0.0
+        pcr_note = ""
 
         # 1. Volatility + Order Flow (up to 2.5)
         if atr_ratio >= ATR_EXPANSION_THRESHOLD and abs(vol_delta_pct) >= VOLUME_DELTA_THRESHOLD_PCT:
@@ -615,7 +761,7 @@ class VolatilityEngine:
         elif (direction == "CE" and obi_5_pct > 0) or (direction == "PE" and obi_5_pct < 0):
             score += 0.5
 
-        # 3. Multi-Timeframe Trend + VWAP + Bollinger + RSI guard (up to 3.5)
+        # 3. Multi-Timeframe Trend + VWAP + Bollinger + RSI exhaustion guard (up to 3.5)
         if vwap_aligned:
             score += 1.0
         if (direction == "CE" and trend_15m == "UP") or (direction == "PE" and trend_15m == "DOWN"):
@@ -625,18 +771,16 @@ class VolatilityEngine:
         if bb_breakout:
             score += 0.5
         if (direction == "CE" and rsi_15m > 76.0) or (direction == "PE" and rsi_15m < 24.0):
-            score -= 1.0  # Exhaustion penalty
+            score -= 1.0
 
         # 4. OI Quadrant + Key Level (up to 2.0)
-        oi_strong = (direction == "CE" and oi_quadrant == "Long Buildup") or (
+        if (direction == "CE" and oi_quadrant == "Long Buildup") or (
             direction == "PE" and oi_quadrant == "Short Buildup"
-        )
-        oi_scalp = (direction == "CE" and oi_quadrant == "Short Covering") or (
-            direction == "PE" and oi_quadrant == "Long Unwinding"
-        )
-        if oi_strong:
+        ):
             score += 1.0
-        elif oi_scalp:
+        elif (direction == "CE" and oi_quadrant == "Short Covering") or (
+            direction == "PE" and oi_quadrant == "Long Unwinding"
+        ):
             score += 0.5
 
         if (direction == "CE" and ("High" in key_level_tag or "PDH" in key_level_tag)) or (
@@ -644,7 +788,31 @@ class VolatilityEngine:
         ):
             score += 1.0
 
-        # 5. News Sentiment (up to +1.0, or opposing block)
+        # 5. NIFTY-specific Option Chain PCR, OI Wall & India VIX check
+        wall_blocked = False
+        if underlying == "NIFTY" and nifty_ctx is not None and nifty_ctx.spot_ltp > 0:
+            pcr_note = f"PCR {nifty_ctx.pcr:.2f}, VIX {nifty_ctx.vix:.1f}"
+            if (direction == "PE" and nifty_ctx.pcr <= 0.85) or (direction == "CE" and nifty_ctx.pcr >= 1.15):
+                score += 1.0
+            elif (direction == "PE" and nifty_ctx.pcr >= 1.30) or (direction == "CE" and nifty_ctx.pcr <= 0.65):
+                score -= 1.0
+
+            if nifty_ctx.vix_chg_pct >= 1.5:
+                score += 0.5
+            elif nifty_ctx.vix > 0 and nifty_ctx.vix < 11.5 and nifty_ctx.vix_chg_pct < -2.0:
+                score -= 0.5
+
+            # Avoid buying right into strong option-writer OI wall
+            if direction == "CE" and nifty_ctx.call_wall_strike > ref_price:
+                if (nifty_ctx.call_wall_strike - ref_price) / ref_price <= 0.0020:
+                    score -= 1.5
+                    wall_blocked = True
+            elif direction == "PE" and nifty_ctx.put_wall_strike > 0 and nifty_ctx.put_wall_strike < ref_price:
+                if (ref_price - nifty_ctx.put_wall_strike) / ref_price <= 0.0020:
+                    score -= 1.5
+                    wall_blocked = True
+
+        # 6. News Sentiment
         news_aligned = (direction == "CE" and news.bias == "BULLISH") or (
             direction == "PE" and news.bias == "BEARISH"
         )
@@ -656,18 +824,23 @@ class VolatilityEngine:
         elif news_opposed:
             score -= 1.5
 
-        # 6. Session bonus
-        if 18 * 60 <= hhmm <= 22 * 60 + 30:
+        # 7. Prime session bonus
+        now_ist = datetime.now(IST)
+        hhmm = now_ist.hour * 60 + now_ist.minute
+        if underlying == "NIFTY" and (9 * 60 + 25 <= hhmm <= 11 * 60 + 30 or 13 * 60 + 30 <= hhmm <= 15 * 60 + 5):
+            score += 0.5
+        elif underlying in ("GOLDM", "SILVERM") and 18 * 60 <= hhmm <= 22 * 60 + 30:
             score += 0.5
 
         score = max(0.0, min(10.0, round(score, 1)))
 
-        # Hard confirmation gates
         blocked_reason: Optional[str] = None
-        if hhmm >= 23 * 60 + 10:
-            blocked_reason = "Late-night close window (after 23:10 IST)"
+        if not mkt_ok:
+            blocked_reason = mkt_reason
         elif news_opposed:
             blocked_reason = f"News ({news.bias}) opposes {direction} setup"
+        elif wall_blocked:
+            blocked_reason = f"Too close to NIFTY OI {'Call' if direction == 'CE' else 'Put'} resistance wall"
         elif not opt.liquidity_ok:
             blocked_reason = f"Option spread too wide ({opt.spread_pct:.2f}%)"
         elif score < CONFIRMED_MIN_SCORE:
@@ -681,7 +854,7 @@ class VolatilityEngine:
         else:
             label = "WAIT"
 
-        return score, is_confirmed, label, blocked_reason
+        return score, is_confirmed, label, blocked_reason, pcr_note
 
     def _build_snapshot(self, state: SymbolState, direction_override: Optional[str] = None) -> SignalSnapshot:
         with self._lock:
@@ -690,6 +863,7 @@ class VolatilityEngine:
             b1h = list(state.bars_1h)
             cur_3m = state.current_bar_3m
             last_ltp = state.last_ltp
+            spot_cached = state.spot_ltp
             avg_tp = state.avg_trade_price
             oi_cached = state.current_oi
             base_oi_cached = state.baseline_oi
@@ -723,6 +897,12 @@ class VolatilityEngine:
         sl_raw = float(depth_data.get("l", 0) or 0)
         if sl_raw > 0:
             sess_low = sl_raw if sess_low <= 0 else min(sess_low, sl_raw)
+
+        nifty_ctx: Optional[NiftyChainContext] = None
+        strike_ref = ltp
+        if state.contract.underlying == "NIFTY":
+            nifty_ctx = self._refresh_nifty_chain()
+            strike_ref = float(spot_cached or nifty_ctx.spot_ltp or ltp)
 
         trend_15m = _compute_trend(b15, ltp)
         trend_1h = _compute_trend(b1h, ltp)
@@ -766,10 +946,12 @@ class VolatilityEngine:
         else:
             key_level_tag = "Mid-Range"
 
-        opt_health = self._select_best_option(state.contract.underlying, ltp, direction)
+        opt_health = self._select_best_option(state.contract.underlying, strike_ref, direction)
         trade_plan = self._compute_trade_plan(ltp, direction, bar, atr_14, state.contract.tick_size, opt_health)
-        score, is_confirmed, conf_label, blocked_reason = self._evaluate_confluence(
+        score, is_confirmed, conf_label, blocked_reason, pcr_note = self._evaluate_confluence(
+            underlying=state.contract.underlying,
             direction=direction,
+            ref_price=strike_ref,
             atr_ratio=atr_ratio,
             vol_delta_pct=vol_delta_pct,
             obi_5_pct=obi_5,
@@ -782,11 +964,13 @@ class VolatilityEngine:
             oi_quadrant=oi_quadrant,
             news=news,
             opt=opt_health,
+            nifty_ctx=nifty_ctx,
         )
 
         return SignalSnapshot(
             contract=state.contract,
             ltp=ltp,
+            strike_ref_price=strike_ref,
             direction=direction,
             atr_14=atr_14,
             current_tr=current_tr,
@@ -808,6 +992,7 @@ class VolatilityEngine:
             is_confirmed=is_confirmed,
             confirmation_label=conf_label,
             blocked_reason=blocked_reason,
+            pcr_note=pcr_note,
         )
 
     def _classify_volume(self, state: SymbolState, ltp: float, vol_delta: float, bid: float, ask: float) -> Tuple[float, float]:
@@ -850,6 +1035,7 @@ class VolatilityEngine:
     def _record_signal(self, sig: SignalSnapshot) -> None:
         if not sig.is_confirmed:
             return
+        tp = sig.trade_plan
         with self._lock:
             self.tracked_signals.append(
                 TrackedSignal(
@@ -860,15 +1046,22 @@ class VolatilityEngine:
                     direction=sig.direction,
                     option_symbol=sig.option_health.contract.symbol,
                     expiry_str=sig.option_health.contract.expiry_date.strftime("%d %b %Y"),
-                    entry_fut=sig.trade_plan.entry_fut,
-                    sl_fut=sig.trade_plan.sl_fut,
-                    t1_fut=sig.trade_plan.t1_fut,
-                    t2_fut=sig.trade_plan.t2_fut,
+                    entry_fut=tp.entry_fut,
+                    sl_fut=tp.sl_fut,
+                    t1_fut=tp.t1_fut,
+                    t2_fut=tp.t2_fut,
+                    sl_inr_est=tp.sl_inr or -1400.0,
+                    t1_inr_est=tp.t1_inr or 2100.0,
+                    t2_inr_est=tp.t2_inr or 3000.0,
                 )
             )
             self._next_signal_id += 1
 
     def _emit_confirmed_trade(self, sig: SignalSnapshot) -> None:
+        self._reset_daily_guard_if_new_day()
+        if self._daily_goal_paused:
+            logger.info("Daily profit/loss guard active; skipped auto alert for %s", sig.contract.symbol)
+            return
         why_text = summarize_trade_why(sig, self.gemini_api_key)
         send_telegram_alert(format_exact_call_message(sig, why_text, is_test=False))
         self._record_signal(sig)
@@ -882,7 +1075,10 @@ class VolatilityEngine:
         )
 
     def _check_tracked_outcomes(self) -> None:
+        self._reset_daily_guard_if_new_day()
         updates: List[str] = []
+        guard_notice: Optional[str] = None
+
         with self._lock:
             for ts in self.tracked_signals:
                 if ts.status in ("T2_HIT", "SL_HIT"):
@@ -898,24 +1094,46 @@ class VolatilityEngine:
 
                 if hit_t2:
                     ts.status = "T2_HIT"
+                    add_inr = (ts.t2_inr_est - ts.realized_inr)
+                    ts.realized_inr = ts.t2_inr_est
+                    self._daily_realized_inr += add_inr
                     updates.append(
                         f"🏆 <b>TARGET 2 HIT — {ts.underlying} {ts.direction}</b>\n"
                         f"<code>{ts.option_symbol}</code> (Exp {ts.expiry_str})\n"
-                        f"Future hit <b>{ltp:g}</b> — Book full profit! ✅"
+                        f"Est. Profit: <b>+₹{ts.t2_inr_est:,.0f} / lot</b> — Book full profit! ✅"
                     )
                 elif hit_t1 and not ts.t1_announced:
                     ts.status = "T1_HIT"
                     ts.t1_announced = True
+                    ts.realized_inr = ts.t1_inr_est * 0.5  # 50% booked; remaining 50% SL moved to cost
+                    self._daily_realized_inr += ts.realized_inr
                     updates.append(
                         f"🎯 <b>TARGET 1 HIT — {ts.underlying} {ts.direction}</b>\n"
                         f"<code>{ts.option_symbol}</code> (Exp {ts.expiry_str})\n"
-                        f"Book 50% &amp; move Stop-Loss to Entry (Fut <b>{ts.entry_fut:g}</b>)."
+                        f"Book 50% (~+₹{ts.t1_inr_est:,.0f}/lot pace) &amp; move Stop-Loss to Entry (Fut <b>{ts.entry_fut:g}</b>)!"
                     )
                 elif hit_sl and not ts.t1_announced:
                     ts.status = "SL_HIT"
+                    ts.realized_inr = ts.sl_inr_est
+                    self._daily_realized_inr += ts.sl_inr_est
+                    self._daily_sl_count += 1
                     updates.append(
                         f"🛑 <b>STOP-LOSS HIT — {ts.underlying} {ts.direction}</b>\n"
-                        f"<code>{ts.option_symbol}</code> — Exit cleanly (Fut {ltp:g})."
+                        f"<code>{ts.option_symbol}</code> — Exit cleanly (-₹{abs(ts.sl_inr_est):,.0f}/lot)."
+                    )
+
+            if not self._daily_goal_paused:
+                if self._daily_realized_inr >= DAILY_PROFIT_GOAL_INR:
+                    self._daily_goal_paused = True
+                    guard_notice = (
+                        f"🏆 <b>DAILY TARGET REACHED (~+₹{self._daily_realized_inr:,.0f} / lot)!</b>\n"
+                        f"Your ₹2,000–₹3,000 daily profit goal is done. Auto-alerts paused for today — protect your profits!"
+                    )
+                elif self._daily_sl_count >= DAILY_MAX_SL_COUNT or self._daily_realized_inr <= DAILY_MAX_LOSS_INR:
+                    self._daily_goal_paused = True
+                    guard_notice = (
+                        f"🛑 <b>DAILY RISK LIMIT REACHED ({self._daily_sl_count} SLs / ₹{self._daily_realized_inr:,.0f}/lot)</b>\n"
+                        f"Auto-alerts paused today to protect capital. Tomorrow is another day!"
                     )
 
         for msg in updates:
@@ -923,21 +1141,31 @@ class VolatilityEngine:
                 send_telegram_alert(msg)
             except Exception as exc:
                 logger.warning("Failed sending outcome update: %s", exc)
+        if guard_notice:
+            try:
+                send_telegram_alert(guard_notice)
+            except Exception as exc:
+                logger.warning("Failed sending daily guard notice: %s", exc)
 
     def _check_serious_alerts_and_news_trades(self) -> None:
-        """Send proactive pre-alerts on breaking macro news / shock moves and confirmed-news trades."""
+        """Send proactive warnings on breaking macro news / shocks and confirmed-news trades."""
+        self._reset_daily_guard_if_new_day()
         now_mono = time.monotonic()
+
         for symbol, state in self.states.items():
-            # 1. Breaking high-impact macro news check
+            mkt_open, _ = _is_market_window(state.contract.underlying, for_trade=False)
+            if not mkt_open:
+                continue
+
             ns = self.news_fetcher.get_sentiment(state.contract.underlying)
             if ns.urgent_headline and ns.urgent_headline not in self._seen_urgent_news:
                 self._seen_urgent_news.add(ns.urgent_headline)
                 impact_prompt = (
-                    "Write ONE short, clear sentence (under 25 words) telling a Gold/Silver trader what "
-                    "this breaking news means right now (sharp up/down risk or caution):\n"
-                    f"Commodity: {state.contract.underlying} | Bias: {ns.bias} | Headline: {ns.urgent_headline}"
+                    "Write ONE short, clear sentence (under 25 words) telling a Nifty/Gold/Silver options trader "
+                    "what this breaking news means right now:\n"
+                    f"Instrument: {state.contract.underlying} | Bias: {ns.bias} | Headline: {ns.urgent_headline}"
                 )
-                fallback = f"{ns.bias.title()} bullion catalyst detected; expect sharp volatility in Gold & Silver."
+                fallback = f"{ns.bias.title()} catalyst detected for {state.contract.underlying}; expect sharp volatility."
                 impact_txt, _ = _call_gemini(impact_prompt, fallback, self.gemini_api_key)
                 try:
                     send_telegram_alert(
@@ -948,14 +1176,14 @@ class VolatilityEngine:
                 except Exception as exc:
                     logger.warning("Failed sending urgent news alert: %s", exc)
 
-            # 2. Sudden 15m price jump (>= 0.9%) shock warning before full trade confirmation
             with self._lock:
                 ltp = state.last_ltp
                 b15 = list(state.bars_15m)
+            shock_pct_thresh = 0.60 if state.contract.underlying == "NIFTY" else 0.90
             if ltp and b15 and (now_mono - state.last_shock_ts) >= 900:
                 ref_open = b15[-1].open
                 pct_15m = ((ltp - ref_open) / ref_open * 100.0) if ref_open > 0 else 0.0
-                if abs(pct_15m) >= 0.90:
+                if abs(pct_15m) >= shock_pct_thresh:
                     state.last_shock_ts = now_mono
                     move_word = "spiked" if pct_15m > 0 else "dropped"
                     try:
@@ -967,8 +1195,7 @@ class VolatilityEngine:
                     except Exception as exc:
                         logger.warning("Failed sending sudden move warning: %s", exc)
 
-            # 3. Confirmed news + confirmed chart alignment check (30m cooldown)
-            if ns.is_confirmed_news and (now_mono - state.last_news_trade_ts) >= 1800:
+            if not self._daily_goal_paused and ns.is_confirmed_news and (now_mono - state.last_news_trade_ts) >= 1800:
                 expected_dir = "CE" if ns.bias == "BULLISH" else "PE"
                 snap = self._build_snapshot(state, direction_override=expected_dir)
                 if snap.is_confirmed and (now_mono - state.last_alert_ts) >= self.cooldown_seconds:
@@ -980,50 +1207,50 @@ class VolatilityEngine:
                         logger.warning("Failed sending confirmed news trade: %s", exc)
 
     def _build_daily_update_message(self, label: str) -> str:
-        """Build concise Gold Mini & Silver Mini daily update with levels, news, and scorecard."""
         now_ist = datetime.now(IST).strftime("%d %b %Y %H:%M IST")
-        lines = [f"📅 <b>{html.escape(label)} — Gold &amp; Silver Mini</b> ({now_ist})\n"]
+        lines = [f"📅 <b>{html.escape(label)} — NIFTY, Gold &amp; Silver</b> ({now_ist})\n"]
         llm_notes: List[str] = []
 
         for und, contract in self.futures_map.items():
             state = self.states[contract.symbol]
             snap = self._build_snapshot(state)
             opt = snap.option_health
+            pcr_txt = f" | {snap.pcr_note}" if snap.pcr_note else ""
             lines.append(
-                f"• <b>{und}</b> (Fut {snap.ltp:,.0f} | 15m {snap.trend_15m} | 1H {snap.trend_1h} | {snap.oi_quadrant})\n"
-                f"  Key Levels: High <b>{state.prev_day_high:,.0f}</b> / Low <b>{state.prev_day_low:,.0f}</b> | "
-                f"News: <b>{snap.news.bias}</b>\n"
+                f"• <b>{und}</b> ({snap.strike_ref_price:,.0f} | 15m {snap.trend_15m} | 1H {snap.trend_1h} | {snap.oi_quadrant}{pcr_txt})\n"
+                f"  Levels: High <b>{state.prev_day_high:,.0f}</b> / Low <b>{state.prev_day_low:,.0f}</b> | News: <b>{snap.news.bias}</b>\n"
                 f"  Watch Option: <code>{opt.contract.symbol}</code> (Exp {opt.contract.expiry_date.strftime('%d %b %Y')})"
             )
             llm_notes.append(
-                f"{und}: LTP={snap.ltp:g}, 15m={snap.trend_15m}, 1H={snap.trend_1h}, OI={snap.oi_quadrant}, "
-                f"PDH={state.prev_day_high:g}, PDL={state.prev_day_low:g}, News={snap.news.bias} ({snap.news.top_headline})"
+                f"{und}: Price={snap.strike_ref_price:g}, 15m={snap.trend_15m}, 1H={snap.trend_1h}, "
+                f"OI={snap.oi_quadrant} {snap.pcr_note}, PDH={state.prev_day_high:g}, PDL={state.prev_day_low:g}, "
+                f"News={snap.news.bias} ({snap.news.top_headline})"
             )
 
         with self._lock:
             total = len(self.tracked_signals)
             wins = sum(1 for x in self.tracked_signals if x.status in ("T1_HIT", "T2_HIT"))
             sl = sum(1 for x in self.tracked_signals if x.status == "SL_HIT")
+            pnl = self._daily_realized_inr
         if total > 0:
-            lines.append(f"\n📊 <b>Today's Trades:</b> {total} | Wins: {wins} | SL: {sl}")
+            lines.append(f"\n📊 <b>Today's Trades:</b> {total} | Wins: {wins} | SL: {sl} | Est. P&amp;L/Lot: <b>₹{pnl:+,.0f}</b>")
 
         prompt = (
-            "Write 2 short plain-English sentences (max 45 words) giving today's Gold Mini & Silver Mini "
-            "outlook and key caution based on these levels & news:\n" + "\n".join(llm_notes)
+            "Write 2 short plain-English sentences (max 45 words) giving a disciplined ₹2,000-₹3,000/day "
+            "outlook for NIFTY, Gold Mini & Silver Mini based on these levels & news:\n" + "\n".join(llm_notes)
         )
-        summary, _ = _call_gemini(prompt, "Trade strictly above PDH / below PDL with news alignment.", self.gemini_api_key)
-        lines.append(f"\n💡 <b>Outlook:</b> {html.escape(summary)}")
+        summary, _ = _call_gemini(prompt, "Trade strictly with trend & news confirmation; stop once daily goal is hit.", self.gemini_api_key)
+        lines.append(f"\n💡 <b>Pro Outlook:</b> {html.escape(summary)}")
         return "\n".join(lines)
 
     def _check_daily_schedules(self) -> None:
-        """Send Morning Outlook (09:05), US Open Check (18:30), and Close Recap (23:55) IST."""
         now_ist = datetime.now(IST)
         today_str = now_ist.strftime("%Y-%m-%d")
         hhmm = now_ist.hour * 60 + now_ist.minute
 
         slots = (
             ("morning", 9 * 60 + 3, 9 * 60 + 45, "Morning Outlook"),
-            ("us_open", 18 * 60 + 28, 19 * 60 + 0, "US Session Update"),
+            ("us_open", 18 * 60 + 28, 19 * 60 + 0, "Evening / US Session Update"),
             ("close", 23 * 60 + 52, 23 * 60 + 56, "Market Close Recap"),
         )
         for key, start_m, end_m, title in slots:
@@ -1037,12 +1264,21 @@ class VolatilityEngine:
                     logger.warning("Failed sending daily update (%s): %s", slot_id, exc)
 
     def process_tick(self, msg: dict) -> None:
-        """Process live tick; run backend checks and ONLY alert Telegram when strictly confirmed."""
         if not isinstance(msg, dict):
             return
         symbol = msg.get("symbol")
         ltp_raw = msg.get("ltp")
-        if not symbol or ltp_raw is None or symbol not in self.states:
+        if not symbol or ltp_raw is None:
+            return
+
+        if symbol == NIFTY_SPOT_SYMBOL:
+            nifty_fut = self.futures_map.get("NIFTY")
+            if nifty_fut and nifty_fut.symbol in self.states:
+                with self._lock:
+                    self.states[nifty_fut.symbol].spot_ltp = float(ltp_raw)
+            return
+
+        if symbol not in self.states:
             return
 
         self.tick_count += 1
@@ -1115,7 +1351,6 @@ class VolatilityEngine:
                 return
 
             now_mono = time.monotonic()
-            # Pre-alert on extreme shock ATR (>= 2.6x) even before full confirmation
             if atr_ratio >= SHOCK_ATR_THRESHOLD and (now_mono - state.last_shock_ts) >= 900:
                 state.last_shock_ts = now_mono
                 shock_dir = "SPIKE UP" if vol_delta_pct > 0 else "DROP"
@@ -1131,7 +1366,6 @@ class VolatilityEngine:
                 return
             direction = "CE" if vol_delta_pct > 0 else "PE"
 
-        # Full backend verification outside lock; ONLY send if strictly confirmed!
         try:
             snap = self._build_snapshot(state, direction_override=direction)
             if not snap.is_confirmed:
@@ -1151,7 +1385,7 @@ class VolatilityEngine:
             self.process_tick(message)
 
     def _on_connect(self) -> None:
-        symbols = list(self.states.keys())
+        symbols = list(self.states.keys()) + [NIFTY_SPOT_SYMBOL]
         logger.info("FyersDataSocket connected; subscribing to %s (SymbolUpdate)", symbols)
         if self._socket is not None:
             self._socket.subscribe(symbols=symbols, data_type="SymbolUpdate")
@@ -1165,14 +1399,15 @@ class VolatilityEngine:
 
     def _send_startup_notification(self) -> None:
         try:
-            g = self.futures_map["GOLDM"]
-            s = self.futures_map["SILVERM"]
+            lines = [
+                f"• <b>{u}:</b> <code>{c.symbol}</code> (Exp {c.expiry_date.strftime('%d %b %Y')})"
+                for u, c in self.futures_map.items()
+            ]
             msg = (
-                f"🟢 <b>Gold &amp; Silver Mini Scanner Online</b>\n"
-                f"• <b>GOLDM:</b> <code>{g.symbol}</code> (Exp {g.expiry_date.strftime('%d %b %Y')})\n"
-                f"• <b>SILVERM:</b> <code>{s.symbol}</code> (Exp {s.expiry_date.strftime('%d %b %Y')})\n\n"
-                f"Only confirmed high-probability Call/Put trades, urgent warnings, and daily updates will be sent.\n"
-                f"Commands: /scan, /gold, /silver, /news, /daily, /stats"
+                f"🟢 <b>NIFTY, Gold &amp; Silver Scanner Online</b>\n"
+                + "\n".join(lines)
+                + "\n\n🎯 <b>Daily Plan:</b> ₹2,000–₹3,000/day goal (auto-pauses after goal or 2 SLs).\n"
+                "💬 Commands: /scan, /nifty, /gold, /silver, /news, /daily, /stats"
             )
             send_telegram_alert(msg)
         except Exception as exc:
@@ -1181,7 +1416,7 @@ class VolatilityEngine:
     def build_on_demand_report(self, underlyings: List[str], user_query: str = "") -> str:
         snapshots = [self._build_snapshot(self.states[self.futures_map[u].symbol]) for u in underlyings if u in self.futures_map]
         if not snapshots:
-            return "⚠️ Please ask about GOLDM or SILVERM."
+            return "⚠️ Please ask about NIFTY, GOLDM, or SILVERM."
 
         if len(snapshots) == 1:
             sig = snapshots[0]
@@ -1198,27 +1433,34 @@ class VolatilityEngine:
     def _format_stats_report(self) -> str:
         with self._lock:
             items = list(self.tracked_signals)
+            pnl = self._daily_realized_inr
+            paused = self._daily_goal_paused
         if not items:
-            return "📊 <b>Today's Trades:</b> None triggered yet."
+            return f"📊 <b>Today's Trades:</b> None triggered yet. (Goal: ₹2,000–₹3,000/day)"
         wins = sum(1 for x in items if x.status in ("T1_HIT", "T2_HIT"))
         sl = sum(1 for x in items if x.status == "SL_HIT")
         rows = [
             f"• #{x.signal_id} {x.created_ist} <code>{x.option_symbol}</code> (Exp {x.expiry_str}) → <b>{x.status}</b>"
             for x in items[-10:]
         ]
-        return f"📊 <b>Today's Scorecard:</b> {len(items)} Trades | Wins: {wins} | SL: {sl}\n\n" + "\n".join(rows)
+        guard_txt = " [PAUSED - GOAL/RISK HIT]" if paused else ""
+        return (
+            f"📊 <b>Today's Scorecard{guard_txt}:</b> {len(items)} Trades | Wins: {wins} | SL: {sl} | "
+            f"Est. P&amp;L/Lot: <b>₹{pnl:+,.0f}</b>\n\n" + "\n".join(rows)
+        )
 
     def _handle_telegram_command(self, text: str) -> None:
         q = text.strip().lower()
         if q in ("/start", "/help", "help"):
             send_telegram_alert(
-                "🤖 <b>Gold &amp; Silver Mini Bot Commands</b>\n"
-                "• /scan — Exact Gold &amp; Silver Call/Put status\n"
+                "🤖 <b>Pro Trading Bot Commands</b>\n"
+                "• /scan — Check NIFTY, GOLDM &amp; SILVERM calls\n"
+                "• /nifty — NIFTY exact Call/Put + expiry + PCR\n"
                 "• /gold — Gold Mini exact Call/Put + expiry\n"
                 "• /silver — Silver Mini exact Call/Put + expiry\n"
-                "• /news — Fresh Gold &amp; Silver news bias\n"
-                "• /daily — Daily Gold &amp; Silver outlook\n"
-                "• /stats — Today's T1/T2/SL scorecard"
+                "• /news — Fresh NIFTY, Gold &amp; Silver news bias\n"
+                "• /daily — Daily outlook &amp; levels\n"
+                "• /stats — Today's ₹ P&amp;L scorecard"
             )
             return
         if q == "/stats":
@@ -1228,20 +1470,22 @@ class VolatilityEngine:
             send_telegram_alert(self._build_daily_update_message("On-Demand Daily Update"))
             return
         if q == "/news":
-            lines = ["📰 <b>Gold &amp; Silver News Bias</b>\n"]
-            for u in ("GOLDM", "SILVERM"):
+            lines = ["📰 <b>NIFTY, Gold &amp; Silver News Bias</b>\n"]
+            for u in ("NIFTY", "GOLDM", "SILVERM"):
                 ns = self.news_fetcher.get_sentiment(u, force_refresh=True)
                 lines.append(f"• <b>{u}:</b> <b>{ns.bias}</b> — <i>{html.escape(ns.top_headline[:115])}</i>")
             send_telegram_alert("\n".join(lines))
             return
 
         targets: List[str] = []
+        if "/nifty" in q or "nifty" in q:
+            targets.append("NIFTY")
         if "/gold" in q or "gold" in q:
             targets.append("GOLDM")
         if "/silver" in q or "silver" in q:
             targets.append("SILVERM")
         if not targets or "/scan" in q or "/status" in q:
-            targets = ["GOLDM", "SILVERM"]
+            targets = [u for u in ("NIFTY", "GOLDM", "SILVERM") if u in self.futures_map]
 
         send_telegram_alert(self.build_on_demand_report(targets, user_query=text.strip()))
 
@@ -1279,7 +1523,7 @@ class VolatilityEngine:
                 time.sleep(3)
 
     def start(self, duration_seconds: int = 0) -> None:
-        """Stream Gold Mini & Silver Mini ticks, monitor serious news/shocks, and send daily updates."""
+        """Stream NIFTY, GOLDM & SILVERM ticks with profit target & serious-news monitoring."""
         self.seed_baselines()
         self._socket = data_ws.FyersDataSocket(
             access_token=self.ws_access_token,
@@ -1338,7 +1582,7 @@ class VolatilityEngine:
                 logger.warning("Error closing FyersDataSocket: %s", exc)
 
     def build_test_snapshot(self) -> Tuple[SignalSnapshot, int]:
-        """Run V3 diagnostic across GOLDM & SILVERM + live WebSocket verification."""
+        """Run V4 diagnostic across NIFTY, GOLDM & SILVERM + live WebSocket verification."""
         self.seed_baselines()
         self._socket = data_ws.FyersDataSocket(
             access_token=self.ws_access_token,
@@ -1351,7 +1595,7 @@ class VolatilityEngine:
         )
         threading.Thread(target=self._socket.connect, daemon=True).start()
         deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and self.tick_count < 2:
+        while time.monotonic() < deadline and self.tick_count < 3:
             time.sleep(0.25)
         ticks_received = self.tick_count
         self.stop()

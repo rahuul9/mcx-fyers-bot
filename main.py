@@ -1,4 +1,4 @@
-"""Main entry point for the MCX Mini Volatility & Options Signal Bot."""
+"""Main entry point for the NIFTY, Gold Mini & Silver Mini Options Signal Bot."""
 
 from __future__ import annotations
 
@@ -36,14 +36,14 @@ def run_test() -> int:
     ws_token = get_ws_access_token()
     logger.info("FYERS authenticated OK (user: %s)", profile.get("data", {}).get("fy_id", "verified"))
 
-    logger.info("=== [2/4] Resolving active MCX mini futures from MCX_COM.csv ===")
+    logger.info("=== [2/4] Resolving active FUT contracts (GOLDM, SILVERM, NIFTY) ===")
     resolver = MCXSymbolResolver()
     futures = resolver.resolve_all_active_futures()
     for underlying, contract in futures.items():
         days_left = trading_days_remaining(contract.expiry_date)
-        logger.info("  %-10s -> %-24s (exp %s, %d trading days left)", underlying, contract.symbol, contract.expiry_date, days_left)
+        logger.info("  %-10s -> %-24s (exp %s, lot %d, %d trading days left)", underlying, contract.symbol, contract.expiry_date, contract.lot_multiplier, days_left)
 
-    logger.info("=== [3/4] Checking live FyersDataSocket ticks, 3m ATR, OBI, OI & ATM option ===")
+    logger.info("=== [3/4] Checking live WebSocket ticks, Multi-TF, Option Chain, News & Exact Call ===")
     engine = VolatilityEngine(
         fyers_client=fyers_client,
         ws_access_token=ws_token,
@@ -87,13 +87,13 @@ def run_live(duration_seconds: int = 0) -> int:
         ws_access_token=ws_token,
         resolver=resolver,
     )
-    logger.info("Starting live MCX Mini Volatility Engine (duration=%ds)...", duration_seconds)
+    logger.info("Starting live NIFTY, Gold & Silver Options Engine (duration=%ds)...", duration_seconds)
     engine.start(duration_seconds=duration_seconds)
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="MCX Mini Volatility & Options Signal Bot")
+    parser = argparse.ArgumentParser(description="NIFTY, Gold Mini & Silver Mini Options Signal Bot")
     parser.add_argument(
         "--test",
         action="store_true",
